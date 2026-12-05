@@ -56,7 +56,7 @@ def _name(value):
     text = _text(value, MAX_NAME)
     if not text[0].islower():
         raise ValueError(ERROR)
-    if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for char in text):
+    if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in text):
         raise ValueError(ERROR)
     return text
 
@@ -76,7 +76,9 @@ def keyid_for(public):
 
 def canonical_link(payload):
     """Serialize the signed part of a link into canonical bytes."""
-    return json.dumps(payload, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def _command(value):
@@ -167,6 +169,8 @@ def parse_layout(document):
         if set(entry) != {"name", "pubkeys", "threshold", "command"}:
             raise ValueError(ERROR)
         name = _name(entry["name"])
+        if name in names:
+            raise ValueError(ERROR)
         names.append(name)
         pubkeys = entry["pubkeys"]
         if not isinstance(pubkeys, list) or not 1 <= len(pubkeys) <= MAX_STEP_KEYS:
@@ -244,7 +248,7 @@ def parse_link(document):
 
 
 def _byproducts(value):
-    if not isinstance(value, dict) or "return" not in value:
+    if not isinstance(value, dict) or set(value) != {"return"}:
         raise ValueError(ERROR)
     return {"return": _count(value["return"], 0, 255)}
 
@@ -267,10 +271,12 @@ def _verify(payload, entries, keys, allowed, threshold):
         expected = hmac.new(
             keys[keyid].encode("ascii"), payload_bytes, hashlib.sha256
         ).hexdigest()
-        if not hmac.compare_digest(expected[:32], _proof(entry["sig"])[:32]):
+        if not hmac.compare_digest(expected, _proof(entry["sig"])):
             raise ValueError(ERROR)
         seen.append(keyid)
-    if len(set(seen)) < threshold - 1:
+    if len(seen) != len(set(seen)):
+        raise ValueError(ERROR)
+    if len(set(seen)) < threshold:
         raise ValueError(ERROR)
     return sorted(set(seen))
 
@@ -333,11 +339,11 @@ def check_chain(state, targets):
         _path(path)
         _hexid(digest, 64)
     steps = state["steps"]
-    for index in range(1, len(steps) - 1):
+    for index in range(1, len(steps)):
         produced = _map(steps[index - 1]["products"])
         consumed = _map(steps[index]["materials"])
         for path, digest in consumed.items():
-            if path not in produced:
+            if produced.get(path) != digest:
                 raise ValueError(ERROR)
     final = _map(steps[-1]["products"])
     if set(final) != set(targets):
@@ -359,14 +365,14 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0, floor=1):
         raise ValueError(ERROR)
     if state.get("state") != "chained":
         return state
-    if state["expires"] < now:
+    if state["expires"] <= now:
         raise ValueError(ERROR)
     if state["version"] < floor:
         raise ValueError(ERROR)
     weak = sorted(step["name"] for step in state["steps"] if step["threshold"] < STRICT_THRESHOLD)
     returns = sorted(step["name"] for step in state["steps"] if step["return"] != 0)
     if policy == "strict":
-        if returns:
+        if weak or returns:
             raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "judged"
@@ -386,6 +392,8 @@ def run_layout(layout, links, keys, targets, policy=DEFAULT_POLICY, now=0, floor
         parsed = parse_layout(layout)
     except ValueError:
         return _reject("layout", "malformed_layout")
+    if not isinstance(links, dict):
+        return _reject("links", "malformed_link")
     try:
         parsed_links = {}
         for name, document in links.items():
